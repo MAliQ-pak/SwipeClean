@@ -4,6 +4,6 @@
     </group>
     <group android:rotation="10" android:pivotX="54" android:pivotY="54">
         <path android:fillColor="#FFFFFF" android:pathData="M41,30h26q6,0 6,6v36q0,6 -6,6h-26q-6,0 -6,-6v-36q0,-6 6,-6z" />
-        <path android:fillColor="#FF4D6D" android:pathData="M54,66 C46,60 42,56 42,50 C42,46 45,43 49,43 C51,43 53,44 54,46 C55,44 57,43 59,43 C63,43 66,46 66,50 C66,56 62,60 54,66z" />
+        <path android:fillColor="#AA3000" android:pathData="M54,66 C46,60 42,56 42,50 C42,46 45,43 49,43 C51,43 53,44 54,46 C55,44 57,43 59,43 C63,43 66,46 66,50 C66,56 62,60 54,66z" />
     </group>
 </vector>
