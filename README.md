@@ -15,5 +15,4 @@ open Review, press Trash and confirm Android's dialog (max 500 per batch).
 - Trashed photos stay recoverable for about 30 days and still use space until then.
 - "Restore last batch" works until you close the app.
 - If Google Photos backup is on, cloud copies may remain.
-- Photos only, no videos.
-- This code has not been compiled or tested yet.
+- Photos and videos. Tap a video to play it.

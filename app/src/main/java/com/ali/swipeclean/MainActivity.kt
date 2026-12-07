@@ -8,7 +8,19 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.MediaStore
+import android.text.format.DateUtils
 import android.text.format.Formatter
+import android.widget.MediaController
+import android.widget.VideoView
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import coil.Coil
+import coil.ImageLoader
+import coil.decode.VideoFrameDecoder
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -53,10 +65,16 @@ import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.random.Random
 
-data class Photo(val id: Long, val uri: Uri, val size: Long)
+data class Photo(
+    val id: Long, val uri: Uri, val size: Long,
+    val added: Long, val isVideo: Boolean, val duration: Long
+)
 
 private val Red = Color(0xFFFF4D6D)
 private val Green = Color(0xFF2ED573)
+private val Gold = Color(0xFFFFD32A)
+private val Violet = Color(0xFF7C4DFF)
+private val Night = Brush.verticalGradient(listOf(Color(0xFF24143F), Color(0xFF0D0B14)))
 
 private val byeLines = listOf("Bye bye 👋", "It's not you, it's your blur", "Ghosted 👻",
     "No second date", "Thank u, next", "Yeeted 🚀")
@@ -65,20 +83,29 @@ private val keepLines = listOf("It's a match 💚", "A keeper!", "Cute. Staying.
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Coil.setImageLoader(
+            ImageLoader.Builder(this).components { add(VideoFrameDecoder.Factory()) }.build()
+        )
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
-                Surface(Modifier.fillMaxSize()) {
-                    Box(Modifier.systemBarsPadding()) { Gate() }
+            MaterialTheme(colorScheme = darkColorScheme(primary = Violet, onPrimary = Color.White)) {
+                Surface(Modifier.fillMaxSize(), color = Color(0xFF0D0B14), contentColor = Color.White) {
+                    Box(Modifier.background(Night).systemBarsPadding()) { Gate() }
                 }
             }
         }
     }
 }
 
-private fun hasAccess(c: Context) = listOf(
+private val permissions = arrayOf(
     Manifest.permission.READ_MEDIA_IMAGES,
+    Manifest.permission.READ_MEDIA_VIDEO,
     "android.permission.READ_MEDIA_VISUAL_USER_SELECTED"
-).any { c.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+)
+
+private fun hasAccess(c: Context): Boolean {
+    fun ok(p: String) = c.checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
+    return (ok(permissions[0]) && ok(permissions[1])) || ok(permissions[2])
+}
 
 @Composable
 fun Gate() {
@@ -92,32 +119,40 @@ fun Gate() {
         Modifier.fillMaxSize().padding(32.dp),
         Arrangement.Center, Alignment.CenterHorizontally
     ) {
-        Text("🔥 SwipeClean", fontSize = 32.sp, fontWeight = FontWeight.Bold)
-        Text("Your photos are waiting for a verdict.", Modifier.padding(16.dp), textAlign = TextAlign.Center)
-        Button(onClick = {
-            ask.launch(arrayOf(
-                Manifest.permission.READ_MEDIA_IMAGES,
-                "android.permission.READ_MEDIA_VISUAL_USER_SELECTED"
-            ))
-        }) { Text("Allow photo access") }
+        Text("🔥", fontSize = 72.sp)
+        Text("SwipeClean", fontSize = 36.sp, fontWeight = FontWeight.Black)
+        Text("Date your gallery. Dump what you don't love.", Modifier.padding(12.dp), textAlign = TextAlign.Center)
+        Spacer(Modifier.height(16.dp))
+        Text("👈  Swipe left to delete\n👉  Swipe right to keep\n▶️  Tap a video to play it", lineHeight = 30.sp)
+        Spacer(Modifier.height(32.dp))
+        Button(onClick = { ask.launch(permissions) }, Modifier.fillMaxWidth().height(56.dp)) {
+            Text("Let's start", fontSize = 18.sp)
+        }
     }
 }
 
 private fun loadPhotos(context: Context): List<Photo> {
-    val base = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
     val out = mutableListOf<Photo>()
-    context.contentResolver.query(
-        base,
-        arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.SIZE),
-        null, null,
-        "${MediaStore.Images.Media.DATE_ADDED} DESC"
-    )?.use { c ->
-        while (c.moveToNext()) {
-            val id = c.getLong(0)
-            out.add(Photo(id, ContentUris.withAppendedId(base, id), c.getLong(1)))
+    fun load(base: Uri, video: Boolean) {
+        val columns = mutableListOf(
+            MediaStore.MediaColumns._ID,
+            MediaStore.MediaColumns.SIZE,
+            MediaStore.MediaColumns.DATE_ADDED
+        )
+        if (video) columns.add(MediaStore.MediaColumns.DURATION)
+        context.contentResolver.query(base, columns.toTypedArray(), null, null, null)?.use { c ->
+            while (c.moveToNext()) {
+                val id = c.getLong(0)
+                out.add(Photo(
+                    id, ContentUris.withAppendedId(base, id), c.getLong(1),
+                    c.getLong(2), video, if (video) c.getLong(3) else 0L
+                ))
+            }
         }
     }
-    return out
+    load(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, false)
+    load(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true)
+    return out.sortedByDescending { it.added }
 }
 
 @Composable
@@ -138,6 +173,10 @@ fun Cleaner() {
     var lastTrashed by remember { mutableStateOf(listOf<Uri>()) }
     var party by remember { mutableIntStateOf(0) }
     var reload by remember { mutableIntStateOf(0) }
+    var filter by remember { mutableIntStateOf(0) }
+    var command by remember { mutableStateOf<Pair<Long, Boolean>?>(null) }
+    var playing by remember { mutableStateOf<Photo?>(null) }
+    var celebration by remember { mutableStateOf<String?>(null) }
 
     fun save() {
         prefs.edit()
@@ -158,7 +197,8 @@ fun Cleaner() {
             history = emptyList()
             lastTrashed = pending.map { it.uri }
             val freed = Formatter.formatFileSize(context, pending.sumOf { it.size })
-            line = "🎉 ${pending.size} photos ($freed) sent to trash!"
+            line = "Nice and tidy ✨"
+            celebration = "${pending.size} items • $freed moved to trash"
             save()
             party++
             reviewing = false
@@ -180,7 +220,8 @@ fun Cleaner() {
         Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator() }
         return
     }
-    val queue = all.filter { it.id !in kept && it.id !in marked }
+    val shown = all.filter { filter == 0 || it.isVideo == (filter == 2) }
+    val queue = shown.filter { it.id !in kept && it.id !in marked }
     val doomed = all.filter { it.id in marked }
     val size = Formatter.formatFileSize(context, doomed.sumOf { it.size })
     val rank = when {
@@ -201,6 +242,7 @@ fun Cleaner() {
             line = keepLines.random()
         }
         history = history + photo.id
+        command = null
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
         if (delete && combo % 10 == 0) party++
         save()
@@ -210,22 +252,27 @@ fun Cleaner() {
         Column(Modifier.fillMaxSize().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             if (reviewing) {
                 BackHandler { reviewing = false }
-                Text("Last chance! Tap a photo to rescue it", fontWeight = FontWeight.Bold)
+                Text("Last chance 👀", fontSize = 26.sp, fontWeight = FontWeight.Black)
+                Text("Tap anything you want to rescue", color = Color.LightGray)
                 LazyVerticalGrid(GridCells.Fixed(3), Modifier.weight(1f).padding(vertical = 12.dp)) {
                     items(doomed, key = { it.id }) { p ->
-                        AsyncImage(
-                            p.uri, "Tap to rescue",
-                            Modifier.aspectRatio(1f).padding(2.dp).clickable {
+                        Box(
+                            Modifier.aspectRatio(1f).padding(3.dp).clip(RoundedCornerShape(14.dp)).clickable {
                                 marked = marked - p.id
                                 kept = kept + p.id
                                 save()
-                            },
-                            contentScale = ContentScale.Crop
-                        )
+                            }
+                        ) {
+                            AsyncImage(p.uri, "Tap to rescue", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                            if (p.isVideo) Text("▶ ${DateUtils.formatElapsedTime(p.duration / 1000)}",
+                                Modifier.align(Alignment.BottomStart).background(Color.Black.copy(alpha = 0.6f)).padding(4.dp),
+                                fontSize = 12.sp)
+                        }
                     }
                 }
                 Button(
                     enabled = doomed.isNotEmpty(),
+                    modifier = Modifier.fillMaxWidth().height(56.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Red),
                     onClick = {
                         pending = doomed.take(500)
@@ -234,39 +281,67 @@ fun Cleaner() {
                         )
                         trash.launch(IntentSenderRequest.Builder(request.intentSender).build())
                     }
-                ) { Text("🗑️ Trash ${minOf(doomed.size, 500)} photos") }
+                ) { Text("🗑️ Trash ${minOf(doomed.size, 500)} items", fontSize = 18.sp) }
                 TextButton(onClick = { reviewing = false }) { Text("Back to swiping") }
             } else {
-                Text("$rank  •  🔥 Combo $combo", fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                Text("${doomed.size} marked • $size • ${queue.size} left")
-                Text(line, Modifier.padding(8.dp), textAlign = TextAlign.Center)
+                Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+                    Column {
+                        Text("SwipeClean", fontSize = 24.sp, fontWeight = FontWeight.Black)
+                        Text(rank, color = Gold, fontSize = 14.sp)
+                    }
+                    Button(enabled = doomed.isNotEmpty(), onClick = { reviewing = true }) {
+                        Text("🗑️ ${doomed.size} • $size")
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp)) {
+                    listOf("All", "Photos", "Videos").forEachIndexed { i, label ->
+                        FilterChip(selected = filter == i, onClick = { filter = i; command = null }, label = { Text(label) })
+                    }
+                }
+                LinearProgressIndicator(
+                    progress = { if (shown.isEmpty()) 0f else 1f - queue.size.toFloat() / shown.size },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), Arrangement.SpaceBetween) {
+                    Text(line, Modifier.weight(1f))
+                    Text(if (combo > 1) "🔥 x$combo" else "${queue.size} left", fontWeight = FontWeight.Bold)
+                }
 
                 Box(Modifier.weight(1f).fillMaxWidth(), Alignment.Center) {
                     if (queue.isEmpty()) {
-                        Text("✨ All done! No photos left to judge.", textAlign = TextAlign.Center)
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text("🏆", fontSize = 72.sp)
+                            Text("All caught up!", fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                            Text("Nothing left to judge here.", color = Color.LightGray)
+                        }
                     } else {
-                        queue.getOrNull(1)?.let { PhotoImage(it, Modifier.fillMaxSize().padding(14.dp)) }
+                        queue.getOrNull(1)?.let {
+                            PhotoImage(it, Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 4.dp))
+                        }
                         val top = queue.first()
-                        key(top.id) { SwipeCard(top) { delete -> swipe(top, delete) } }
+                        key(top.id) {
+                            SwipeCard(
+                                top,
+                                forced = command?.takeIf { it.first == top.id }?.second,
+                                onTap = { if (top.isVideo) playing = top }
+                            ) { delete -> swipe(top, delete) }
+                        }
                     }
                 }
 
-                Row(Modifier.padding(top = 12.dp), Arrangement.spacedBy(12.dp)) {
-                    OutlinedButton(
-                        enabled = history.isNotEmpty(),
-                        onClick = {
-                            val id = history.last()
-                            history = history.dropLast(1)
-                            kept = kept - id
-                            marked = marked - id
-                            combo = 0
-                            line = "Rewind ⏪"
-                            save()
-                        }
-                    ) { Text("↩ Undo") }
-                    Button(enabled = doomed.isNotEmpty(), onClick = { reviewing = true }) {
-                        Text("Review (${doomed.size})")
+                Row(Modifier.padding(top = 16.dp), Arrangement.spacedBy(28.dp), Alignment.CenterVertically) {
+                    RoundButton("✕", Red, 72, queue.isNotEmpty()) { command = queue.first().id to true }
+                    RoundButton("↩", Gold, 52, history.isNotEmpty()) {
+                        val id = history.last()
+                        history = history.dropLast(1)
+                        kept = kept - id
+                        marked = marked - id
+                        command = null
+                        combo = 0
+                        line = "Rewind ⏪"
+                        save()
                     }
+                    RoundButton("♥", Green, 72, queue.isNotEmpty()) { command = queue.first().id to false }
                 }
                 if (lastTrashed.isNotEmpty()) {
                     TextButton(onClick = {
@@ -278,22 +353,74 @@ fun Cleaner() {
         }
         if (party > 0) key(party) { Confetti() }
     }
+
+    celebration?.let { message ->
+        AlertDialog(
+            onDismissRequest = { celebration = null },
+            title = { Text("🎉 Boom! Cleaned.") },
+            text = { Text("$message. Space frees up once the trash is emptied.") },
+            confirmButton = { TextButton(onClick = { celebration = null }) { Text("Keep going") } }
+        )
+    }
+    playing?.let { VideoPlayer(it) { playing = null } }
+}
+
+@Composable
+fun RoundButton(symbol: String, color: Color, size: Int, enabled: Boolean, onClick: () -> Unit) {
+    val tint = if (enabled) color else Color.Gray
+    Box(
+        Modifier.size(size.dp).clip(CircleShape).background(tint.copy(alpha = 0.15f))
+            .border(2.dp, tint, CircleShape).clickable(enabled = enabled, onClick = onClick),
+        Alignment.Center
+    ) { Text(symbol, color = tint, fontSize = (size * 0.42f).sp, fontWeight = FontWeight.Bold) }
+}
+
+@Composable
+fun VideoPlayer(video: Photo, onClose: () -> Unit) {
+    Dialog(onClose, DialogProperties(usePlatformDefaultWidth = false)) {
+        Box(Modifier.fillMaxSize().background(Color.Black), Alignment.Center) {
+            AndroidView(factory = { context ->
+                VideoView(context).apply {
+                    val controls = MediaController(context)
+                    controls.setAnchorView(this)
+                    setMediaController(controls)
+                    setVideoURI(video.uri)
+                    setOnPreparedListener { start() }
+                }
+            })
+            TextButton(onClick = onClose, Modifier.align(Alignment.TopEnd).padding(16.dp)) {
+                Text("✕ Close", color = Color.White, fontSize = 18.sp)
+            }
+        }
+    }
 }
 
 @Composable
 fun PhotoImage(photo: Photo, modifier: Modifier) {
     AsyncImage(
-        photo.uri, "Photo",
-        modifier.clip(RoundedCornerShape(24.dp)).background(Color(0xFF1E1E1E)),
+        photo.uri, if (photo.isVideo) "Video" else "Photo",
+        modifier.clip(RoundedCornerShape(28.dp)).background(Color(0xFF1B1726)),
         contentScale = ContentScale.Fit
     )
 }
 
 @Composable
-fun SwipeCard(photo: Photo, onSwipe: (Boolean) -> Unit) {
+fun SwipeCard(photo: Photo, forced: Boolean?, onTap: () -> Unit, onSwipe: (Boolean) -> Unit) {
+    val context = LocalContext.current
     val x = remember { Animatable(0f) }
     val scope = rememberCoroutineScope()
     var done by remember { mutableStateOf(false) }
+    var width by remember { mutableIntStateOf(1080) }
+
+    suspend fun fly(delete: Boolean) {
+        done = true
+        x.animateTo(if (delete) -width * 1.5f else width * 1.5f, tween(280))
+        onSwipe(delete)
+    }
+
+    LaunchedEffect(forced) {
+        if (forced != null && !done) fly(forced)
+    }
 
     Box(
         Modifier
@@ -302,7 +429,9 @@ fun SwipeCard(photo: Photo, onSwipe: (Boolean) -> Unit) {
                 translationX = x.value
                 rotationZ = x.value / 50f
             }
+            .pointerInput(Unit) { detectTapGestures { onTap() } }
             .pointerInput(Unit) {
+                width = size.width
                 detectDragGestures(
                     onDrag = { change, drag ->
                         change.consume()
@@ -311,21 +440,31 @@ fun SwipeCard(photo: Photo, onSwipe: (Boolean) -> Unit) {
                     onDragCancel = { scope.launch { x.animateTo(0f, spring()) } },
                     onDragEnd = {
                         if (!done) scope.launch {
-                            val limit = size.width * 0.3f
-                            if (abs(x.value) > limit) {
-                                done = true
-                                val left = x.value < 0
-                                x.animateTo(if (left) -size.width * 1.5f else size.width * 1.5f, tween(220))
-                                onSwipe(left)
-                            } else {
-                                x.animateTo(0f, spring(dampingRatio = 0.5f))
-                            }
+                            if (abs(x.value) > size.width * 0.3f) fly(x.value < 0)
+                            else x.animateTo(0f, spring(dampingRatio = 0.5f))
                         }
                     }
                 )
             }
     ) {
         PhotoImage(photo, Modifier.fillMaxSize())
+        if (photo.isVideo) Box(
+            Modifier.align(Alignment.Center).size(76.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.55f)),
+            Alignment.Center
+        ) { Text("▶", color = Color.White, fontSize = 32.sp) }
+
+        val date = DateUtils.formatDateTime(
+            context, photo.added * 1000,
+            DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_YEAR
+        )
+        val length = if (photo.isVideo) "  •  🎬 ${DateUtils.formatElapsedTime(photo.duration / 1000)}" else ""
+        Text(
+            "$date  •  ${Formatter.formatFileSize(context, photo.size)}$length",
+            Modifier.align(Alignment.BottomCenter).padding(16.dp)
+                .clip(CircleShape).background(Color.Black.copy(alpha = 0.65f))
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            color = Color.White, fontSize = 14.sp
+        )
         Stamp("NOPE 🗑️", Red, Modifier.align(Alignment.TopEnd)) { (-x.value / 250f).coerceIn(0f, 1f) }
         Stamp("KEEP 💚", Green, Modifier.align(Alignment.TopStart)) { (x.value / 250f).coerceIn(0f, 1f) }
     }
@@ -338,7 +477,7 @@ fun Stamp(text: String, color: Color, modifier: Modifier, opacity: () -> Float) 
         modifier
             .padding(24.dp)
             .graphicsLayer { alpha = opacity() }
-            .border(4.dp, color, RoundedCornerShape(8.dp))
+            .border(4.dp, color, RoundedCornerShape(12.dp))
             .background(Color.Black.copy(alpha = 0.5f))
             .padding(12.dp),
         color = color, fontSize = 28.sp, fontWeight = FontWeight.Black
