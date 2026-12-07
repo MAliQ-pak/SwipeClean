@@ -21,6 +21,9 @@ import androidx.compose.ui.window.DialogProperties
 import coil.Coil
 import coil.ImageLoader
 import coil.decode.VideoFrameDecoder
+import coil.decode.ImageDecoderDecoder
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -67,7 +70,8 @@ import kotlin.random.Random
 
 data class Photo(
     val id: Long, val uri: Uri, val size: Long,
-    val added: Long, val isVideo: Boolean, val duration: Long
+    val added: Long, val isVideo: Boolean, val duration: Long,
+    val name: String, val isAudio: Boolean, val isGif: Boolean
 )
 
 private val Red = Color(0xFFFF4D6D)
@@ -84,7 +88,10 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Coil.setImageLoader(
-            ImageLoader.Builder(this).components { add(VideoFrameDecoder.Factory()) }.build()
+            ImageLoader.Builder(this).components {
+                add(VideoFrameDecoder.Factory())
+                add(ImageDecoderDecoder.Factory())
+            }.build()
         )
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(primary = Violet, onPrimary = Color.White)) {
@@ -99,12 +106,13 @@ class MainActivity : ComponentActivity() {
 private val permissions = arrayOf(
     Manifest.permission.READ_MEDIA_IMAGES,
     Manifest.permission.READ_MEDIA_VIDEO,
+    Manifest.permission.READ_MEDIA_AUDIO,
     "android.permission.READ_MEDIA_VISUAL_USER_SELECTED"
 )
 
 private fun hasAccess(c: Context): Boolean {
     fun ok(p: String) = c.checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
-    return (ok(permissions[0]) && ok(permissions[1])) || ok(permissions[2])
+    return (ok(permissions[0]) && ok(permissions[1])) || ok(permissions[3])
 }
 
 @Composable
@@ -123,7 +131,7 @@ fun Gate() {
         Text("SwipeClean", fontSize = 36.sp, fontWeight = FontWeight.Black)
         Text("Date your gallery. Dump what you don't love.", Modifier.padding(12.dp), textAlign = TextAlign.Center)
         Spacer(Modifier.height(16.dp))
-        Text("👈  Swipe left to delete\n👉  Swipe right to keep\n▶️  Tap a video to play it", lineHeight = 30.sp)
+        Text("👈  Swipe left to delete\n👉  Swipe right to keep\n▶️  Tap a video or audio to play it", lineHeight = 30.sp)
         Spacer(Modifier.height(32.dp))
         Button(onClick = { ask.launch(permissions) }, Modifier.fillMaxWidth().height(56.dp)) {
             Text("Let's start", fontSize = 18.sp)
@@ -133,25 +141,29 @@ fun Gate() {
 
 private fun loadPhotos(context: Context): List<Photo> {
     val out = mutableListOf<Photo>()
-    fun load(base: Uri, video: Boolean) {
+    fun load(base: Uri, video: Boolean, audio: Boolean) {
         val columns = mutableListOf(
             MediaStore.MediaColumns._ID,
             MediaStore.MediaColumns.SIZE,
-            MediaStore.MediaColumns.DATE_ADDED
+            MediaStore.MediaColumns.DATE_ADDED,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.MIME_TYPE
         )
-        if (video) columns.add(MediaStore.MediaColumns.DURATION)
+        if (video || audio) columns.add(MediaStore.MediaColumns.DURATION)
         context.contentResolver.query(base, columns.toTypedArray(), null, null, null)?.use { c ->
             while (c.moveToNext()) {
                 val id = c.getLong(0)
                 out.add(Photo(
-                    id, ContentUris.withAppendedId(base, id), c.getLong(1),
-                    c.getLong(2), video, if (video) c.getLong(3) else 0L
+                    id, ContentUris.withAppendedId(base, id), c.getLong(1), c.getLong(2),
+                    video, if (video || audio) c.getLong(5) else 0L,
+                    c.getString(3) ?: "Unnamed", audio, c.getString(4) == "image/gif"
                 ))
             }
         }
     }
-    load(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, false)
-    load(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true)
+    load(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, video = false, audio = false)
+    load(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, video = true, audio = false)
+    load(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, video = false, audio = true)
     return out.sortedByDescending { it.added }
 }
 
@@ -220,7 +232,15 @@ fun Cleaner() {
         Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator() }
         return
     }
-    val shown = all.filter { filter == 0 || it.isVideo == (filter == 2) }
+    val shown = all.filter {
+        when (filter) {
+            1 -> !it.isVideo && !it.isAudio && !it.isGif
+            2 -> it.isVideo
+            3 -> it.isGif
+            4 -> it.isAudio
+            else -> true
+        }
+    }
     val queue = shown.filter { it.id !in kept && it.id !in marked }
     val doomed = all.filter { it.id in marked }
     val size = Formatter.formatFileSize(context, doomed.sumOf { it.size })
@@ -263,7 +283,9 @@ fun Cleaner() {
                                 save()
                             }
                         ) {
-                            AsyncImage(p.uri, "Tap to rescue", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                            if (p.isAudio) Box(Modifier.fillMaxSize().background(Color(0xFF1B1726)).padding(6.dp), Alignment.Center) {
+                                Text("🎵\n${p.name}", textAlign = TextAlign.Center, fontSize = 11.sp, maxLines = 3)
+                            } else AsyncImage(p.uri, "Tap to rescue", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                             if (p.isVideo) Text("▶ ${DateUtils.formatElapsedTime(p.duration / 1000)}",
                                 Modifier.align(Alignment.BottomStart).background(Color.Black.copy(alpha = 0.6f)).padding(4.dp),
                                 fontSize = 12.sp)
@@ -293,8 +315,8 @@ fun Cleaner() {
                         Text("🗑️ ${doomed.size} • $size")
                     }
                 }
-                Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp)) {
-                    listOf("All", "Photos", "Videos").forEachIndexed { i, label ->
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
+                    listOf("All", "Photos", "Videos", "GIFs", "Audio").forEachIndexed { i, label ->
                         FilterChip(selected = filter == i, onClick = { filter = i; command = null }, label = { Text(label) })
                     }
                 }
@@ -323,7 +345,7 @@ fun Cleaner() {
                             SwipeCard(
                                 top,
                                 forced = command?.takeIf { it.first == top.id }?.second,
-                                onTap = { if (top.isVideo) playing = top }
+                                onTap = { if (top.isVideo || top.isAudio) playing = top }
                             ) { delete -> swipe(top, delete) }
                         }
                     }
@@ -379,7 +401,10 @@ fun RoundButton(symbol: String, color: Color, size: Int, enabled: Boolean, onCli
 fun VideoPlayer(video: Photo, onClose: () -> Unit) {
     Dialog(onClose, DialogProperties(usePlatformDefaultWidth = false)) {
         Box(Modifier.fillMaxSize().background(Color.Black), Alignment.Center) {
-            AndroidView(factory = { context ->
+            if (video.isAudio) Text("🎵 ${video.name}",
+                Modifier.align(Alignment.TopCenter).padding(top = 96.dp, start = 24.dp, end = 24.dp),
+                color = Color.White, textAlign = TextAlign.Center)
+            AndroidView(modifier = Modifier.fillMaxWidth(), factory = { context ->
                 VideoView(context).apply {
                     val controls = MediaController(context)
                     controls.setAnchorView(this)
@@ -397,7 +422,13 @@ fun VideoPlayer(video: Photo, onClose: () -> Unit) {
 
 @Composable
 fun PhotoImage(photo: Photo, modifier: Modifier) {
-    AsyncImage(
+    if (photo.isAudio) Box(modifier.clip(RoundedCornerShape(28.dp)).background(Color(0xFF1B1726))) {
+        Column(Modifier.align(Alignment.TopCenter).padding(top = 110.dp, start = 24.dp, end = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            Text("🎵", fontSize = 72.sp)
+            Text(photo.name, textAlign = TextAlign.Center, maxLines = 3)
+        }
+    } else AsyncImage(
         photo.uri, if (photo.isVideo) "Video" else "Photo",
         modifier.clip(RoundedCornerShape(28.dp)).background(Color(0xFF1B1726)),
         contentScale = ContentScale.Fit
@@ -448,7 +479,7 @@ fun SwipeCard(photo: Photo, forced: Boolean?, onTap: () -> Unit, onSwipe: (Boole
             }
     ) {
         PhotoImage(photo, Modifier.fillMaxSize())
-        if (photo.isVideo) Box(
+        if (photo.isVideo || photo.isAudio) Box(
             Modifier.align(Alignment.Center).size(76.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.55f)),
             Alignment.Center
         ) { Text("▶", color = Color.White, fontSize = 32.sp) }
@@ -457,7 +488,7 @@ fun SwipeCard(photo: Photo, forced: Boolean?, onTap: () -> Unit, onSwipe: (Boole
             context, photo.added * 1000,
             DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_YEAR
         )
-        val length = if (photo.isVideo) "  •  🎬 ${DateUtils.formatElapsedTime(photo.duration / 1000)}" else ""
+        val length = if (photo.isVideo || photo.isAudio) "  •  ⏱ ${DateUtils.formatElapsedTime(photo.duration / 1000)}" else ""
         Text(
             "$date  •  ${Formatter.formatFileSize(context, photo.size)}$length",
             Modifier.align(Alignment.BottomCenter).padding(16.dp)
