@@ -18,7 +18,7 @@ def find(pattern):
     sh("uiautomator dump /sdcard/ui.xml")
     xml = sh("cat /sdcard/ui.xml")
     for node in re.findall(r"<node [^>]*>", xml):
-        label = " ".join(re.findall(r' (?:text|content-desc)="([^"]*)"', node))
+        label = " ".join(re.findall(r' (?:text|content-desc)="([^"]*)"', node)).strip()
         if re.search(pattern, label, re.I):
             x1, y1, x2, y2 = map(int, re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node).groups())
             return (x1 + x2) // 2, (y1 + y2) // 2
